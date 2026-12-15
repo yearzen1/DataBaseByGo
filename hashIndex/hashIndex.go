@@ -61,10 +61,29 @@ func (hashIndexdb HashIndexDb) Get(key int64) (string, error) {
 	}
 }
 
-func (hashIndexDb *HashIndexDb) close() error {
+func (hashIndexDb *HashIndexDb) Close() error {
+	return hashIndexDb.File.Close()
+}
+
+func createHashindex(h *map[int]entry, f *os.File) error {
 
 }
 
-func open(path string) (*HashIndexDb, error) {
-
+func Open(path string) (*HashIndexDb, error) {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	stat, err := file.Stat()
+	if err != nil {
+		cerr := file.Close()
+		if err != nil {
+			return nil, fmt.Errorf("%v,%v", err, cerr)
+		}
+		return nil, err
+	}
+	hashindex := make(map[int64]entry)
+	// 重建hashindex
+	hashIndexdb := HashIndexDb{hashindex, file, stat.Size()}
+	return &hashIndexdb, nil
 }
