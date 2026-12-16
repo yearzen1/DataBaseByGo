@@ -1,10 +1,12 @@
 package hashindex
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/yearzen1/DataBaseByGo/basicdb"
@@ -36,7 +38,7 @@ func (hashIndexdb *HashIndexDb) Set(kv basicdb.KeyValue) error {
 	if err != nil {
 		return err
 	}
-	hashIndexdb.Hashindex[d.kv.Key] = entry{hashIndexdb.FileOffset, int64(n)}
+	hashIndexdb.Hashindex[d.kv.Key] = entry{hashIndexdb.FileOffset, int64(n) - 1}
 	hashIndexdb.FileOffset += int64(n)
 	return nil
 }
@@ -56,7 +58,7 @@ func (hashIndexdb HashIndexDb) Get(key int64) (string, error) {
 		if stringSlice == nil {
 			return "", errors.New("key存在，但value格式不对")
 		} else {
-			return stringSlice[1][:len(stringSlice[1])-1], nil
+			return stringSlice[1], nil
 		}
 	}
 }
@@ -65,8 +67,21 @@ func (hashIndexDb *HashIndexDb) Close() error {
 	return hashIndexDb.File.Close()
 }
 
-func createHashindex(h *map[int]entry, f *os.File) error {
-
+func createHashindex(h map[int64]entry, f *os.File) error {
+	scan := bufio.NewScanner(f)
+	offset := int64(0)
+	for scan.Scan() {
+		line := scan.Text()
+		stringSlice := strings.SplitN(line, ":", 2)
+		key, err := strconv.Atoi(stringSlice[0])
+		if err != nil {
+			return err
+		}
+		e := entry{offset, int64(len(stringSlice[0])+len(stringSlice[1])) + 1}
+		h[int64(key)] = e
+		offset += e.length + 1
+	}
+	return scan.Err()
 }
 
 func Open(path string) (*HashIndexDb, error) {
@@ -74,16 +89,21 @@ func Open(path string) (*HashIndexDb, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			file.Close()
+		}
+	}()
 	stat, err := file.Stat()
 	if err != nil {
-		cerr := file.Close()
-		if err != nil {
-			return nil, fmt.Errorf("%v,%v", err, cerr)
-		}
 		return nil, err
 	}
 	hashindex := make(map[int64]entry)
 	// 重建hashindex
+	err = createHashindex(hashindex, file)
+	if err != nil {
+		return nil, err
+	}
 	hashIndexdb := HashIndexDb{hashindex, file, stat.Size()}
 	return &hashIndexdb, nil
 }
