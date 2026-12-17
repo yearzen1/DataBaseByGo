@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/yearzen1/DataBaseByGo/basicdb"
 )
@@ -16,6 +17,7 @@ type HashIndexDb struct {
 	Hashindex  map[int64]entry
 	File       *os.File
 	FileOffset int64
+	rwmutex    *sync.RWMutex
 }
 
 type data struct {
@@ -33,6 +35,8 @@ func (d data) String() string {
 
 // 追加写入，并将key和偏移量和value长度写入hashindex
 func (hashIndexdb *HashIndexDb) Set(kv basicdb.KeyValue) error {
+	hashIndexdb.rwmutex.Lock()
+	defer hashIndexdb.rwmutex.Unlock()
 	d := data{kv}
 	n, err := hashIndexdb.File.WriteAt([]byte(d.String()+"\n"), hashIndexdb.FileOffset)
 	if err != nil {
@@ -44,8 +48,11 @@ func (hashIndexdb *HashIndexDb) Set(kv basicdb.KeyValue) error {
 }
 
 // 读取hash中的key对应的offset,不在的话返回，在的话，根据偏移量读取数据
-func (hashIndexdb HashIndexDb) Get(key int64) (string, error) {
-	if entry, ok := hashIndexdb.Hashindex[key]; ok == false {
+func (hashIndexdb *HashIndexDb) Get(key int64) (string, error) {
+	hashIndexdb.rwmutex.RLock()
+	entry, ok := hashIndexdb.Hashindex[key]
+	hashIndexdb.rwmutex.RUnlock()
+	if ok == false {
 		return "", errors.New("key不存在")
 	} else {
 		b := make([]byte, entry.length)
@@ -104,6 +111,6 @@ func Open(path string) (*HashIndexDb, error) {
 	if err != nil {
 		return nil, err
 	}
-	hashIndexdb := HashIndexDb{hashindex, file, stat.Size()}
+	hashIndexdb := HashIndexDb{hashindex, file, stat.Size(), new(sync.RWMutex)}
 	return &hashIndexdb, nil
 }

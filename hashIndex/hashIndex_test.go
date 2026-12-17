@@ -1,8 +1,11 @@
 package hashindex
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	basicdb "github.com/yearzen1/DataBaseByGo/basicdb"
@@ -271,5 +274,71 @@ func TestOpenRejectsFileWithoutTrailingNewline(t *testing.T) {
 	}
 	if err == nil {
 		t.Error("Open returned nil error for file without trailing newline, want error")
+	}
+}
+
+func TestConcurrentSetGet(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.db")
+	db := openTestDB(t, path)
+
+	const (
+		workers = 8
+		keys    = 10
+		rounds  = 100
+	)
+	for k := int64(0); k < keys; k++ {
+		if err := db.Set(basicdb.KeyValue{Key: k, Value: "init"}); err != nil {
+			t.Fatalf("initial Set(%d) returned error: %v", k, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Go(func() {
+			for i := 0; i < rounds; i++ {
+				key := int64((g + i) % keys)
+				val := fmt.Sprintf("w%d-r%d", g, i)
+				if err := db.Set(basicdb.KeyValue{Key: key, Value: val}); err != nil {
+					t.Errorf("worker %d Set(%d) returned error: %v", g, key, err)
+					return
+				}
+				got, err := db.Get(int64((g + i + 1) % keys))
+				if err != nil {
+					t.Errorf("worker %d Get returned error: %v", g, err)
+					return
+				}
+				if got != "init" && !strings.HasPrefix(got, "w") {
+					t.Errorf("worker %d Get returned unexpected value %q", g, got)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait() // 按约定，等所有并发操作结束
+
+	// 并发结束后再顺序写入最终值，确认最后一次写入可读、索引一致。
+	for k := int64(0); k < keys; k++ {
+		want := fmt.Sprintf("final-%d", k)
+		if err := db.Set(basicdb.KeyValue{Key: k, Value: want}); err != nil {
+			t.Fatalf("final Set(%d) returned error: %v", k, err)
+		}
+		got, err := db.Get(k)
+		if err != nil {
+			t.Fatalf("final Get(%d) returned error: %v", k, err)
+		}
+		if got != want {
+			t.Errorf("final Get(%d) = %q, want %q", k, got, want)
+		}
+	}
+
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) returned error: %v", path, err)
+	}
+	if db.FileOffset != stat.Size() {
+		t.Errorf("FileOffset = %d, want file size %d", db.FileOffset, stat.Size())
+	}
+	if len(db.Hashindex) != keys {
+		t.Errorf("len(Hashindex) = %d, want %d", len(db.Hashindex), keys)
 	}
 }
