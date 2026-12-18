@@ -85,16 +85,47 @@ func hashIndexDemo() error {
 		fmt.Printf("   Get(99) 返回错误: %v\n", err)
 	}
 
+	fmt.Println("3. 删除数据（追加墓碑记录，不修改旧记录）")
+	if err := db.Delete(2); err != nil {
+		return err
+	}
+	fmt.Printf("   Delete(2) 后索引条目数: %d，FileOffset: %d\n", len(db.Hashindex), db.FileOffset)
+	if _, err := db.Get(2); err != nil {
+		fmt.Printf("   Get(2) 返回错误: %v\n", err)
+	}
+	value, err := db.Get(1)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("   Get(1) = %q（其他 key 不受影响）\n", value)
+
 	if err := db.Close(); err != nil {
 		return err
 	}
-	fmt.Println("3. 关闭文件: ok")
+	fmt.Println("4. 关闭文件: ok")
+
+	fmt.Println("5. 重新打开验证墓碑回放")
+	reopened, err := hashindex.Open(demoPath)
+	if err != nil {
+		return err
+	}
+	if _, err := reopened.Get(2); err != nil {
+		fmt.Printf("   重开后 Get(2) 返回错误: %v\n", err)
+	}
+	value, err = reopened.Get(1)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("   重开后 Get(1) = %q\n", value)
+	if err := reopened.Close(); err != nil {
+		return err
+	}
 
 	content, err := os.ReadFile(demoPath)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("4. 文件内容:\n%s", content)
+	fmt.Printf("6. 文件内容（key 2 的墓碑行仍在日志中）:\n%s", content)
 	return nil
 }
 

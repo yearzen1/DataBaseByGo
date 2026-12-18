@@ -201,6 +201,299 @@ func TestSetOnClosedFile(t *testing.T) {
 	}
 }
 
+func TestDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "delete.db")
+	db := openTestDB(t, path)
+
+	for _, kv := range []basicdb.KeyValue{
+		{Key: 1, Value: "one"},
+		{Key: 2, Value: "two"},
+		{Key: 3, Value: "three"},
+	} {
+		if err := db.Set(kv); err != nil {
+			t.Fatalf("Set(%d, %q) returned error: %v", kv.Key, kv.Value, err)
+		}
+	}
+
+	// 删除不存在的 key 是幂等的，不写日志、不推进偏移。
+	offsetBefore := db.FileOffset
+	if err := db.Delete(999); err != nil {
+		t.Fatalf("Delete(999) returned error: %v", err)
+	}
+	if db.FileOffset != offsetBefore {
+		t.Errorf("FileOffset changed after deleting nonexistent key: got %d, want %d", db.FileOffset, offsetBefore)
+	}
+
+	if err := db.Delete(2); err != nil {
+		t.Fatalf("Delete(2) returned error: %v", err)
+	}
+	if _, err := db.Get(2); err == nil {
+		t.Error("Get(2) after Delete returned nil error, want key not found error")
+	}
+	if _, ok := db.Hashindex[2]; ok {
+		t.Error("key 2 is still in Hashindex after Delete")
+	}
+	if len(db.Hashindex) != 2 {
+		t.Errorf("len(Hashindex) = %d, want 2", len(db.Hashindex))
+	}
+	for key, want := range map[int64]string{1: "one", 3: "three"} {
+		got, err := db.Get(key)
+		if err != nil {
+			t.Errorf("Get(%d) after deleting key 2 returned error: %v", key, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("Get(%d) = %q, want %q", key, got, want)
+		}
+	}
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) returned error: %v", path, err)
+	}
+	if db.FileOffset != stat.Size() {
+		t.Errorf("FileOffset = %d, want file size %d", db.FileOffset, stat.Size())
+	}
+
+	// 删除后可以重新写入同一个 key。
+	if err := db.Set(basicdb.KeyValue{Key: 2, Value: "two again"}); err != nil {
+		t.Fatalf("Set after Delete returned error: %v", err)
+	}
+	got, err := db.Get(2)
+	if err != nil {
+		t.Fatalf("Get(2) after re-Set returned error: %v", err)
+	}
+	if got != "two again" {
+		t.Errorf("Get(2) after re-Set = %q, want %q", got, "two again")
+	}
+
+	// 重复删除已经删除的 key 同样不写日志。
+	offsetBefore = db.FileOffset
+	if err := db.Delete(999); err != nil {
+		t.Fatalf("repeated Delete(999) returned error: %v", err)
+	}
+	if db.FileOffset != offsetBefore {
+		t.Errorf("FileOffset changed after repeated Delete: got %d, want %d", db.FileOffset, offsetBefore)
+	}
+}
+
+func TestReopenAfterDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reopen_delete.db")
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q) returned error: %v", path, err)
+	}
+	for _, kv := range []basicdb.KeyValue{
+		{Key: 1, Value: "one"},
+		{Key: 2, Value: "two"},
+		{Key: 3, Value: "three"},
+	} {
+		if err := db.Set(kv); err != nil {
+			t.Fatalf("Set(%d, %q) returned error: %v", kv.Key, kv.Value, err)
+		}
+	}
+	if err := db.Delete(2); err != nil {
+		t.Fatalf("Delete(2) returned error: %v", err)
+	}
+	// 删除后再写入同一个 key，墓碑之后的记录应覆盖墓碑。
+	if err := db.Delete(3); err != nil {
+		t.Fatalf("Delete(3) returned error: %v", err)
+	}
+	if err := db.Set(basicdb.KeyValue{Key: 3, Value: "three again"}); err != nil {
+		t.Fatalf("Set(3) after Delete returned error: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) returned error: %v", path, err)
+	}
+	tombstoneLine := fmt.Sprintf("2:%s\n", tombStoneValue)
+	if !strings.Contains(string(content), tombstoneLine) {
+		t.Errorf("file content %q does not contain tombstone line %q", content, tombstoneLine)
+	}
+
+	reopened := openTestDB(t, path)
+	if _, err := reopened.Get(2); err == nil {
+		t.Error("Get(2) after reopen returned nil error, want key not found error")
+	}
+	if _, ok := reopened.Hashindex[2]; ok {
+		t.Error("deleted key 2 resurrected in Hashindex after reopen")
+	}
+	want := map[int64]string{1: "one", 3: "three again"}
+	for key, w := range want {
+		got, err := reopened.Get(key)
+		if err != nil {
+			t.Errorf("after reopen Get(%d) returned error: %v", key, err)
+			continue
+		}
+		if got != w {
+			t.Errorf("after reopen Get(%d) = %q, want %q", key, got, w)
+		}
+	}
+	if len(reopened.Hashindex) != len(want) {
+		t.Errorf("after reopen len(Hashindex) = %d, want %d", len(reopened.Hashindex), len(want))
+	}
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) returned error: %v", path, err)
+	}
+	if reopened.FileOffset != stat.Size() {
+		t.Errorf("after reopen FileOffset = %d, want file size %d", reopened.FileOffset, stat.Size())
+	}
+
+	// 重开之后再删除，再次重开后仍应生效。
+	if err := reopened.Delete(1); err != nil {
+		t.Fatalf("Delete(1) after reopen returned error: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	reopenedAgain := openTestDB(t, path)
+	if _, err := reopenedAgain.Get(1); err == nil {
+		t.Error("Get(1) after second reopen returned nil error, want key not found error")
+	}
+	got, err := reopenedAgain.Get(3)
+	if err != nil {
+		t.Fatalf("Get(3) after second reopen returned error: %v", err)
+	}
+	if got != "three again" {
+		t.Errorf("Get(3) after second reopen = %q, want %q", got, "three again")
+	}
+}
+
+func TestDeleteOnClosedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "delete_closed.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q) returned error: %v", path, err)
+	}
+	if err := db.Set(basicdb.KeyValue{Key: 1, Value: "hello"}); err != nil {
+		t.Fatalf("Set returned error: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	offsetBefore := db.FileOffset
+	if err := db.Delete(1); err == nil {
+		t.Error("Delete after Close returned nil error, want error")
+	}
+	if _, ok := db.Hashindex[1]; !ok {
+		t.Error("failed Delete after Close removed key 1 from Hashindex")
+	}
+	if db.FileOffset != offsetBefore {
+		t.Errorf("FileOffset changed after failed Delete: got %d, want %d", db.FileOffset, offsetBefore)
+	}
+}
+
+func TestSetRejectsTombstoneValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sentinel.db")
+	db := openTestDB(t, path)
+
+	if err := db.Set(basicdb.KeyValue{Key: 1, Value: "ok"}); err != nil {
+		t.Fatalf("Set returned error: %v", err)
+	}
+	offsetBefore := db.FileOffset
+
+	if err := db.Set(basicdb.KeyValue{Key: 2, Value: tombStoneValue}); err == nil {
+		t.Error("Set with tombstone value returned nil error, want error")
+	}
+	if err := db.Set(basicdb.KeyValue{Key: 1, Value: tombStoneValue}); err == nil {
+		t.Error("Set overwriting with tombstone value returned nil error, want error")
+	}
+	if db.FileOffset != offsetBefore {
+		t.Errorf("FileOffset changed after rejected Set: got %d, want %d", db.FileOffset, offsetBefore)
+	}
+	if _, ok := db.Hashindex[2]; ok {
+		t.Error("rejected Set inserted key 2 into Hashindex")
+	}
+	got, err := db.Get(1)
+	if err != nil {
+		t.Fatalf("Get(1) returned error: %v", err)
+	}
+	if got != "ok" {
+		t.Errorf("Get(1) = %q, want %q", got, "ok")
+	}
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) returned error: %v", path, err)
+	}
+	if stat.Size() != offsetBefore {
+		t.Errorf("file size = %d, want %d", stat.Size(), offsetBefore)
+	}
+}
+
+func TestConcurrentSetGetDelete(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent_delete.db")
+	db := openTestDB(t, path)
+
+	const (
+		workers = 8
+		keys    = 10
+		rounds  = 100
+	)
+	for k := int64(0); k < keys; k++ {
+		if err := db.Set(basicdb.KeyValue{Key: k, Value: "init"}); err != nil {
+			t.Fatalf("initial Set(%d) returned error: %v", k, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Go(func() {
+			for i := 0; i < rounds; i++ {
+				key := int64((g + i) % keys)
+				val := fmt.Sprintf("w%d-r%d", g, i)
+				if err := db.Set(basicdb.KeyValue{Key: key, Value: val}); err != nil {
+					t.Errorf("worker %d Set(%d) returned error: %v", g, key, err)
+					return
+				}
+				other := int64((g + i + 2) % keys)
+				if err := db.Delete(other); err != nil {
+					t.Errorf("worker %d Delete(%d) returned error: %v", g, other, err)
+					return
+				}
+				// key 可能被其他 goroutine 删除，读到错误是允许的；但如果存在，就不能是墓碑值。
+				got, err := db.Get(other)
+				if err == nil && (got == tombStoneValue || (got != "init" && !strings.HasPrefix(got, "w"))) {
+					t.Errorf("worker %d Get(%d) returned unexpected value %q", g, other, got)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	for k := int64(0); k < keys; k++ {
+		want := fmt.Sprintf("final-%d", k)
+		if err := db.Set(basicdb.KeyValue{Key: k, Value: want}); err != nil {
+			t.Fatalf("final Set(%d) returned error: %v", k, err)
+		}
+		got, err := db.Get(k)
+		if err != nil {
+			t.Fatalf("final Get(%d) returned error: %v", k, err)
+		}
+		if got != want {
+			t.Errorf("final Get(%d) = %q, want %q", k, got, want)
+		}
+	}
+
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat(%q) returned error: %v", path, err)
+	}
+	if db.FileOffset != stat.Size() {
+		t.Errorf("FileOffset = %d, want file size %d", db.FileOffset, stat.Size())
+	}
+	if len(db.Hashindex) != keys {
+		t.Errorf("len(Hashindex) = %d, want %d", len(db.Hashindex), keys)
+	}
+}
+
 // openNoPanic 捕获 Open 内的 panic，使测试以失败而不是整进程崩溃的方式报告。
 func openNoPanic(t *testing.T, path string) (*HashIndexDb, error) {
 	t.Helper()
@@ -222,24 +515,16 @@ func openNoPanic(t *testing.T, path string) (*HashIndexDb, error) {
 
 func TestOpenMalformedFile(t *testing.T) {
 	cases := []struct {
-		name       string
-		content    string
-		skipReason string
+		name    string
+		content string
 	}{
 		{name: "non numeric key", content: "abc:value\n"},
 		{name: "line without colon", content: "1:ok\nbadline\n"},
-		{
-			name:       "numeric key without colon",
-			content:    "1:ok\n2\n",
-			skipReason: "已知问题：createHashindex 未检查冒号是否存在，会触发 index out of range 且泄漏文件句柄",
-		},
+		{name: "numeric key without colon", content: "1:ok\n2\n"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.skipReason != "" {
-				t.Skip(tc.skipReason)
-			}
 			path := filepath.Join(t.TempDir(), "bad.db")
 			if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
 				t.Fatalf("WriteFile returned error: %v", err)
