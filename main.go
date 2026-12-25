@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,9 @@ func main() {
 	}
 	if err := concurrencyDemo(); err != nil {
 		fmt.Println("并发耗时对比出错:", err)
+	}
+	if err := complexityDemo(); err != nil {
+		fmt.Println("时间复杂度对比出错:", err)
 	}
 }
 
@@ -282,5 +286,107 @@ func concurrencyDemo() error {
 
 	fmt.Println("说明: 只写的 Set 争抢同一把写锁，并发只会更慢；只读虽然共享读锁可并行，但单次操作极短、数据又在系统缓存里，")
 	fmt.Println("      加锁与调度开销可能超过并行收益，实测也不一定更快。并发要跑赢串行，瓶颈必须在可并行的部分。")
+	return nil
+}
+
+// complexityDemo 用不同数据规模实测 basicdb 与 hashIndex 的 Set/Get 平均耗时，
+// 展示两套实现的复杂度差异：
+//   - basicdb: Set O(1)（追加写），Get O(n)（每次打开文件并扫描全部记录）
+//   - hashIndex: Set O(1)（追加写 + 更新内存索引），Get O(1)（哈希表定位 + 单次 ReadAt）
+func complexityDemo() error {
+	const (
+		basicIters = 100
+		hashIters  = 1000
+	)
+	sizes := []int{1000, 10000, 100000}
+
+	dir, err := os.MkdirTemp("", "complexity-demo-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+
+	measure := func(iters int, fn func(i int) error) (time.Duration, error) {
+		start := time.Now()
+		for i := 0; i < iters; i++ {
+			if err := fn(i); err != nil {
+				return 0, err
+			}
+		}
+		return time.Since(start) / time.Duration(iters), nil
+	}
+
+	fmt.Println("\n=== basicdb vs hashIndex 时间复杂度对比 ===")
+	fmt.Printf("每个规模预先写入 N 条数据（不计时）；basicdb 计时 %d 次、hashIndex 计时 %d 次，取平均\n", basicIters, hashIters)
+	fmt.Printf("%-8s %14s %14s %14s %14s\n", "规模 N", "basicdb Set", "basicdb Get", "hashIndex Set", "hashIndex Get")
+	fmt.Printf("%-8s %14s %14s %14s %14s\n", "", "(ns/op)", "(ns/op)", "(ns/op)", "(ns/op)")
+
+	for _, n := range sizes {
+		// 按两者共同的日志格式 key:value\n 一次性生成文件，避免准备阶段上万次
+		// 文件开关耗时干扰计时；hashIndex 再通过 Open 重建内存索引（不计时）。
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "%d:value-%d\n", i, i)
+		}
+		content := []byte(sb.String())
+
+		basicPath := filepath.Join(dir, fmt.Sprintf("basic-%d.db", n))
+		if err := os.WriteFile(basicPath, content, 0o644); err != nil {
+			return err
+		}
+
+		basicSet, err := measure(basicIters, func(i int) error {
+			key := n + i
+			return basicdb.KeyValue{Key: int64(key), Value: fmt.Sprintf("value-%d", key)}.Set(basicPath)
+		})
+		if err != nil {
+			return fmt.Errorf("basicdb Set N=%d: %w", n, err)
+		}
+
+		basicGet, err := measure(basicIters, func(i int) error {
+			_, _, err := basicdb.KeyValue{}.Get(basicPath, i%n)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("basicdb Get N=%d: %w", n, err)
+		}
+
+		hashPath := filepath.Join(dir, fmt.Sprintf("hash-%d.db", n))
+		if err := os.WriteFile(hashPath, content, 0o644); err != nil {
+			return err
+		}
+		db, err := hashindex.Open(hashPath)
+		if err != nil {
+			return err
+		}
+
+		hashSet, err := measure(hashIters, func(i int) error {
+			key := n + i
+			return db.Set(basicdb.KeyValue{Key: int64(key), Value: fmt.Sprintf("value-%d", key)})
+		})
+		if err != nil {
+			_ = db.Close()
+			return fmt.Errorf("hashIndex Set N=%d: %w", n, err)
+		}
+
+		hashGet, err := measure(hashIters, func(i int) error {
+			_, err := db.Get(int64(i % n))
+			return err
+		})
+		if err != nil {
+			_ = db.Close()
+			return fmt.Errorf("hashIndex Get N=%d: %w", n, err)
+		}
+		if err := db.Close(); err != nil {
+			return err
+		}
+
+		fmt.Printf("%-8d %14d %14d %14d %14d\n",
+			n, basicSet.Nanoseconds(), basicGet.Nanoseconds(), hashSet.Nanoseconds(), hashGet.Nanoseconds())
+	}
+
+	fmt.Println("说明: basicdb 的 Get 每次都要扫描整个文件，耗时随 N 近似线性增长，为 O(n)（小 N 时文件开关的固定开销占比高，N 越大越明显）；")
+	fmt.Println("      hashIndex 的 Get 通过内存哈希表定位后只读取一条记录，耗时随 N 基本持平，为 O(1)；")
+	fmt.Println("      两者的 Set 都是追加写，随 N 基本持平，为 O(1)（basicdb 每次需开关文件，绝对耗时更高）。")
 	return nil
 }
