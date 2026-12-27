@@ -39,7 +39,7 @@ const maxSegmentLength uint64 = 64000 //byte
 const maxSegmentID = 999999           //创建seg时，进行判断，如果大于这个数，就返回error，超过上限
 
 func (h *recordHeader) encode() ([]byte, error) {
-	b := make([]byte, 17)
+	b := make([]byte, headerSize)
 	if h.deleted {
 		b[0] = 1
 	} else {
@@ -51,7 +51,7 @@ func (h *recordHeader) encode() ([]byte, error) {
 	} else if n != 8 {
 		return nil, errors.New("编码不够8字节")
 	}
-	n, err = binary.Encode(b[1:9], binary.LittleEndian, h.key)
+	n, err = binary.Encode(b[9:17], binary.LittleEndian, h.key)
 	if err != nil {
 		return nil, err
 	} else if n != 8 {
