@@ -1,16 +1,22 @@
 package bitcask
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 )
 
-type record struct {
+type recordHeader struct {
 	deleted     bool
 	valueLength int64
 	key         int64
-	value       string
+}
+
+type record struct {
+	header recordHeader
+	value  string
 }
 
 // 17byte + x byte
@@ -28,8 +34,31 @@ type HashIndexDb struct {
 	maxSegmentLength uint64
 }
 
+const headerSize uint = 17
 const maxSegmentLength uint64 = 64000 //byte
 const maxSegmentID = 999999           //创建seg时，进行判断，如果大于这个数，就返回error，超过上限
+
+func (h *recordHeader) encode() ([]byte, error) {
+	b := make([]byte, 17)
+	if h.deleted {
+		b[0] = 1
+	} else {
+		b[0] = 0
+	}
+	n, err := binary.Encode(b[1:9], binary.LittleEndian, h.valueLength)
+	if err != nil {
+		return nil, err
+	} else if n != 8 {
+		return nil, errors.New("编码不够8字节")
+	}
+	n, err = binary.Encode(b[1:9], binary.LittleEndian, h.key)
+	if err != nil {
+		return nil, err
+	} else if n != 8 {
+		return nil, errors.New("编码不够8字节")
+	}
+	return b, nil
+}
 
 func makeHashMap(h *HashIndexDb) error {
 	b := make([]byte, 17)
@@ -37,6 +66,10 @@ func makeHashMap(h *HashIndexDb) error {
 	for _, v := range h.segments {
 		for {
 			n, err := v.ReadAt(b, int64(offset))
+			if v != nil {
+				return err
+			}
+
 		}
 	}
 	return nil
