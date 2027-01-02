@@ -1,26 +1,12 @@
 package bitcask
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 )
-
-type recordHeader struct {
-	deleted     bool
-	valueLength int64
-	key         int64
-}
-
-type record struct {
-	header recordHeader
-	value  string
-}
-
-// 17byte + x byte
 
 type entry struct {
 	segmentIndex uint32
@@ -39,57 +25,6 @@ const headerSize uint = 17
 const maxSegmentLength uint64 = 64000 //byte
 const maxSegmentID = 999999           //创建seg时，进行判断，如果大于这个数，就返回error，超过上限
 
-func (h *recordHeader) encode() ([]byte, error) {
-	b := make([]byte, headerSize)
-	if h.deleted {
-		b[0] = 1
-	} else {
-		b[0] = 0
-	}
-	n, err := binary.Encode(b[1:9], binary.LittleEndian, h.valueLength)
-	if err != nil {
-		return nil, err
-	} else if n != 8 {
-		return nil, errors.New("编码不够8字节")
-	}
-	n, err = binary.Encode(b[9:17], binary.LittleEndian, h.key)
-	if err != nil {
-		return nil, err
-	} else if n != 8 {
-		return nil, errors.New("编码不够8字节")
-	}
-	return b, nil
-}
-
-// header decode
-func recordHeaderDecode(b []byte) (*recordHeader, error) {
-	if len(b) != int(headerSize) {
-		return nil, errors.New("字节数组长度不为17")
-	}
-
-	r := &recordHeader{}
-
-	if b[0] == 1 {
-		r.deleted = true
-	} else if b[0] == 0 {
-		r.deleted = false
-	} else {
-		return nil, errors.New("第一个字节不为0或1")
-	}
-
-	_, err := binary.Decode(b[1:9], binary.LittleEndian, &(r.valueLength))
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = binary.Decode(b[9:17], binary.LittleEndian, &(r.valueLength))
-	if err != nil {
-		return nil, err
-	}
-
-	return r, nil
-}
-
 func makeHashMap(h *HashIndexDb) error {
 	b := make([]byte, 17)
 	offset := uint64(0)
@@ -102,7 +37,7 @@ func makeHashMap(h *HashIndexDb) error {
 				break
 			}
 
-			r, err := recordHeaderDecode(b)
+			r, err := RecordHeaderDecode(b)
 			if err != nil {
 				return err
 			}
@@ -162,10 +97,20 @@ func Open(dir string) (*HashIndexDb, error) {
 	}
 	return hashIndexDb, nil
 }
+
 func findSegmentFIleName(segmentIndex uint32) string {
 	return fmt.Sprintf("%06d.seg", segmentIndex)
 }
 
-func (h HashIndexDb) Close() error {
+func (h *HashIndexDb) Close() error {
+	var errs []error
+	for _, v := range h.segments {
+		errs = append(errs, v.Close())
+	}
+	return errors.Join(errs...)
+}
 
+func (h *HashIndexDb) Write(key int64, value string) error {
+	rh := RecordHeader{false, int64(len(value)), key}
+	r := Record{rh, value}
 }
